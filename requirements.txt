@@ -1,0 +1,8 @@
+# =========================
+# LLM + Runtime
+# =========================
+vllm>=0.15.0
+transformers>=4.43.0
+sentencepiece>=0.1.99
+huggingface_hub>=0.20.3
+runpod>=1.6.2

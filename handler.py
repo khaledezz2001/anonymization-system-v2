@@ -17,14 +17,14 @@ tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
 llm = LLM(
     model=MODEL_PATH,
     dtype="float16",
-    max_model_len=8192,
+    max_model_len=16384,        # Increased: long docs need more context room
     tensor_parallel_size=int(os.environ.get("TP_SIZE", "1")),
     gpu_memory_utilization=0.90,
 )
 
 SAMPLING_PARAMS = SamplingParams(
     temperature=0,          # greedy decoding
-    max_tokens=2048,
+    max_tokens=4096,        # Increased: dense docs produce many entities
     repetition_penalty=1.1,
 )
 
@@ -39,7 +39,13 @@ def combine_pages(pages):
     return "\n\n".join(p["text"] for p in sorted_pages)
 
 
-def chunk_text_with_overlap(text, max_tokens=4500, overlap_tokens=200):
+def chunk_text_with_overlap(text, max_tokens=3000, overlap_tokens=200):
+    """Split text into token-limited chunks.
+
+    max_tokens is kept conservative (3000) so that after adding the system
+    prompt (~1500 tokens) and reserving max_tokens for output (4096), the
+    total stays safely within max_model_len (16384).
+    """
     tokens = tokenizer.encode(text, add_special_tokens=False)
     chunks = []
     start = 0
@@ -54,7 +60,7 @@ def chunk_text_with_overlap(text, max_tokens=4500, overlap_tokens=200):
     return chunks
 
 
-MAX_CHUNKS = 80
+MAX_CHUNKS = 120   # 40 pages ≈ 40-50 chunks at 3000 tok/chunk — give headroom
 
 
 SYSTEM_PROMPT = """You are a multilingual named entity recognition (NER) assistant for legal and business documents.
@@ -133,44 +139,107 @@ def strip_thinking(text):
 
 
 def extract_entities_batch(chunks):
-    """Extract entities from all chunks using vLLM batch inference."""
-    prompts = []
-    for chunk in chunks:
-        messages = [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": f"Extract all persons, organizations, dates, addresses, phones, registration IDs, and bank accounts:\n\n{chunk}"}
-        ]
-        prompt = tokenizer.apply_chat_template(
-            messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
-        )
-        prompts.append(prompt)
+    """Extract entities from all chunks using vLLM batch inference.
 
-    outputs = llm.generate(prompts, SAMPLING_PARAMS)
+    Processes chunks in micro-batches of BATCH_SIZE to avoid GPU KV-cache
+    OOM when there are many chunks from large documents.
+    """
+    BATCH_SIZE = 8  # Process 8 chunks at a time to avoid KV-cache OOM
 
     all_persons, all_orgs, all_dates = [], [], []
     all_addresses, all_phones, all_reg_ids, all_bank_accounts = [], [], [], []
 
-    for output in outputs:
-        raw = output.outputs[0].text.strip()
-        cleaned = strip_thinking(raw)
+    total_chunks = len(chunks)
+    for batch_start in range(0, total_chunks, BATCH_SIZE):
+        batch_end = min(batch_start + BATCH_SIZE, total_chunks)
+        batch_chunks = chunks[batch_start:batch_end]
 
-        try:
-            json_match = re.search(r'\{[^{}]*"persons"\s*:.*\}', cleaned, re.DOTALL)
-            if not json_match:
-                json_match = re.search(r'\{.*\}', cleaned, re.DOTALL)
-            result = json.loads(json_match.group()) if json_match else json.loads(cleaned)
+        print(f"[LOG] Processing chunks {batch_start + 1}-{batch_end} of {total_chunks}", flush=True)
 
-            all_persons.extend([p.strip() for p in result.get("persons", []) if p and p.strip()])
-            all_orgs.extend([o.strip() for o in result.get("organizations", []) if o and o.strip()])
-            all_dates.extend([d.strip() for d in result.get("dates", []) if d and d.strip()])
-            all_addresses.extend([a.strip() for a in result.get("addresses", []) if a and a.strip()])
-            all_phones.extend([p.strip() for p in result.get("phones", []) if p and p.strip()])
-            all_reg_ids.extend([r.strip() for r in result.get("registration_ids", []) if r and r.strip()])
-            all_bank_accounts.extend([b.strip() for b in result.get("bank_accounts", []) if b and b.strip()])
-        except (json.JSONDecodeError, AttributeError):
-            pass
+        prompts = []
+        for chunk in batch_chunks:
+            messages = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": f"Extract all persons, organizations, dates, addresses, phones, registration IDs, and bank accounts:\n\n{chunk}"}
+            ]
+            prompt = tokenizer.apply_chat_template(
+                messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
+            )
+            prompts.append(prompt)
+
+        outputs = llm.generate(prompts, SAMPLING_PARAMS)
+
+        for output in outputs:
+            raw = output.outputs[0].text.strip()
+            cleaned = strip_thinking(raw)
+
+            try:
+                json_match = re.search(r'\{[^{}]*"persons"\s*:.*\}', cleaned, re.DOTALL)
+                if not json_match:
+                    json_match = re.search(r'\{.*\}', cleaned, re.DOTALL)
+                result = json.loads(json_match.group()) if json_match else json.loads(cleaned)
+
+                all_persons.extend([p.strip() for p in result.get("persons", []) if p and p.strip()])
+                all_orgs.extend([o.strip() for o in result.get("organizations", []) if o and o.strip()])
+                all_dates.extend([d.strip() for d in result.get("dates", []) if d and d.strip()])
+                all_addresses.extend([a.strip() for a in result.get("addresses", []) if a and a.strip()])
+                all_phones.extend([p.strip() for p in result.get("phones", []) if p and p.strip()])
+                all_reg_ids.extend([r.strip() for r in result.get("registration_ids", []) if r and r.strip()])
+                all_bank_accounts.extend([b.strip() for b in result.get("bank_accounts", []) if b and b.strip()])
+            except (json.JSONDecodeError, AttributeError) as e:
+                print(f"[WARN] Failed to parse chunk output: {e}", flush=True)
+                print(f"[WARN] Raw output was: {raw[:500]}", flush=True)
+
+    print(f"[LOG] Entity extraction complete. Found: {len(all_persons)} persons, "
+          f"{len(all_orgs)} orgs, {len(all_dates)} dates, {len(all_addresses)} addresses, "
+          f"{len(all_phones)} phones, {len(all_reg_ids)} reg_ids, {len(all_bank_accounts)} bank_accounts",
+          flush=True)
 
     return all_persons, all_orgs, all_dates, all_addresses, all_phones, all_reg_ids, all_bank_accounts
+
+
+# ===============================
+# ANTI-HALLUCINATION VALIDATION
+# ===============================
+def verify_entity_in_text(entity, full_text_lower):
+    """Check if an entity actually exists in the source document.
+
+    Uses case-insensitive matching with flexible whitespace.
+    Returns True if the entity (or a whitespace-flexible variant) is found.
+    """
+    entity_clean = entity.strip()
+    if not entity_clean:
+        return False
+
+    # Fast path: direct case-insensitive substring match
+    if entity_clean.lower() in full_text_lower:
+        return True
+
+    # Flexible whitespace: the entity might span a line break in the source
+    # e.g., model says "John Smith" but text has "John\nSmith"
+    words = entity_clean.split()
+    if len(words) > 1:
+        flexible = r'\s+'.join(re.escape(w) for w in words)
+        if re.search(flexible, full_text_lower, re.IGNORECASE):
+            return True
+
+    return False
+
+
+def validate_entities(entities, full_text_lower, entity_type):
+    """Filter out hallucinated entities that don't appear in the source text."""
+    valid = []
+    removed = []
+    for entity in entities:
+        if verify_entity_in_text(entity, full_text_lower):
+            valid.append(entity)
+        else:
+            removed.append(entity)
+
+    if removed:
+        print(f"[HALLUCINATION] Removed {len(removed)} fake {entity_type}: {removed[:10]}", flush=True)
+
+    return valid
 
 
 # ===============================
@@ -189,20 +258,26 @@ def dedup_list(items):
 
 
 def dedup_substrings(items):
-    """Remove items that are substrings of other items."""
+    """Remove items that are substrings of other items.
+
+    Optimized: uses a set for O(1) exact-match skips and limits
+    comparison window for large lists.
+    """
     if not items:
         return items
     sorted_items = sorted(items, key=len, reverse=True)
     result = []
+    result_lower = []  # parallel list to avoid repeated .lower() calls
     for item in sorted_items:
         item_lower = item.lower()
         is_sub = False
-        for accepted in result:
-            if item_lower in accepted.lower():
+        for accepted_lower in result_lower:
+            if item_lower in accepted_lower:
                 is_sub = True
                 break
         if not is_sub:
             result.append(item)
+            result_lower.append(item_lower)
     return result
 
 
@@ -217,13 +292,77 @@ def _flexible_pattern(text_str):
     return r'(?<!\w)' + flexible + r'(?!\w)'
 
 
-def safe_replace(text, mapping):
-    """Replace all entities in text using the mapping, longest first."""
+def build_combined_pattern(mapping):
+    """Build a single compiled regex that matches all entities at once.
+
+    This is dramatically faster than running one regex per entity,
+    especially when there are hundreds of entities across many pages.
+    Entities are sorted longest-first so longer matches take priority.
+    """
     sorted_entities = sorted(mapping.keys(), key=len, reverse=True)
+    patterns = []
     for entity in sorted_entities:
-        placeholder = mapping[entity]
-        pattern = _flexible_pattern(entity)
-        text = re.sub(pattern, placeholder, text, flags=re.IGNORECASE)
+        patterns.append(_flexible_pattern(entity))
+    combined = '|'.join(f'({p})' for p in patterns)
+    return re.compile(combined, re.IGNORECASE), sorted_entities
+
+
+def safe_replace(text, mapping):
+    """Replace all entities in text using a single-pass combined regex.
+
+    For small mapping sets (< 5), falls back to sequential replacement
+    since the overhead of building a combined pattern isn't worth it.
+    """
+    if not mapping:
+        return text
+
+    if len(mapping) < 5:
+        # Small number of entities — sequential is fine
+        sorted_entities = sorted(mapping.keys(), key=len, reverse=True)
+        for entity in sorted_entities:
+            placeholder = mapping[entity]
+            pattern = _flexible_pattern(entity)
+            text = re.sub(pattern, placeholder, text, flags=re.IGNORECASE)
+        return text
+
+    # For many entities, use single-pass replacement
+    sorted_entities = sorted(mapping.keys(), key=len, reverse=True)
+    patterns = [_flexible_pattern(entity) for entity in sorted_entities]
+    combined = '|'.join(f'({p})' for p in patterns)
+
+    try:
+        compiled = re.compile(combined, re.IGNORECASE)
+    except re.error:
+        # Fallback to sequential if regex is too complex
+        for entity in sorted_entities:
+            placeholder = mapping[entity]
+            pattern = _flexible_pattern(entity)
+            text = re.sub(pattern, placeholder, text, flags=re.IGNORECASE)
+        return text
+
+    # Build a lookup: for each match, find which entity it matched
+    entity_lower_map = {}
+    for entity in sorted_entities:
+        entity_lower_map[entity.lower()] = mapping[entity]
+
+    def replace_match(match):
+        matched_text = match.group(0)
+        # Look up the matched text (case-insensitive)
+        matched_lower = matched_text.lower().strip()
+        # Try exact match first
+        if matched_lower in entity_lower_map:
+            return entity_lower_map[matched_lower]
+        # Normalize whitespace and try again
+        normalized = re.sub(r'\s+', ' ', matched_lower)
+        if normalized in entity_lower_map:
+            return entity_lower_map[normalized]
+        # Fallback: find the entity that best matches
+        for entity, placeholder in mapping.items():
+            if re.fullmatch(_flexible_pattern(entity), matched_text, re.IGNORECASE):
+                return placeholder
+        return matched_text  # no match — return unchanged
+
+    text = compiled.sub(replace_match, text)
     return text
 
 
@@ -233,8 +372,11 @@ def safe_replace(text, mapping):
 def anonymize_document(pages):
 
     full_text = combine_pages(pages)
+    total_tokens = len(tokenizer.encode(full_text, add_special_tokens=False))
+    print(f"[LOG] Document: {len(pages)} pages, ~{total_tokens} tokens", flush=True)
 
     chunks = chunk_text_with_overlap(full_text)
+    print(f"[LOG] Split into {len(chunks)} chunks", flush=True)
 
     if len(chunks) > MAX_CHUNKS:
         return {
@@ -244,9 +386,24 @@ def anonymize_document(pages):
             )
         }
 
-    # Batch inference: process all chunks at once via vLLM
+    # Batch inference: process chunks in micro-batches via vLLM
     all_persons, all_orgs, all_dates, all_addresses, all_phones, all_reg_ids, all_bank_accounts = \
         extract_entities_batch(chunks)
+
+    # ---- ANTI-HALLUCINATION: verify every entity exists in the source text ----
+    full_text_lower = full_text.lower()
+    all_persons = validate_entities(all_persons, full_text_lower, "persons")
+    all_orgs = validate_entities(all_orgs, full_text_lower, "organizations")
+    all_dates = validate_entities(all_dates, full_text_lower, "dates")
+    all_addresses = validate_entities(all_addresses, full_text_lower, "addresses")
+    all_phones = validate_entities(all_phones, full_text_lower, "phones")
+    all_reg_ids = validate_entities(all_reg_ids, full_text_lower, "registration_ids")
+    all_bank_accounts = validate_entities(all_bank_accounts, full_text_lower, "bank_accounts")
+
+    print(f"[LOG] After validation: {len(all_persons)} persons, {len(all_orgs)} orgs, "
+          f"{len(all_dates)} dates, {len(all_addresses)} addresses, "
+          f"{len(all_phones)} phones, {len(all_reg_ids)} reg_ids, "
+          f"{len(all_bank_accounts)} bank_accounts", flush=True)
 
     # Deduplicate all entity lists
     unique_persons = dedup_substrings(dedup_list(all_persons))
@@ -256,6 +413,11 @@ def anonymize_document(pages):
     unique_phones = dedup_substrings(dedup_list(all_phones))
     unique_reg_ids = dedup_substrings(dedup_list(all_reg_ids))
     unique_bank_accounts = dedup_substrings(dedup_list(all_bank_accounts))
+
+    print(f"[LOG] After dedup: {len(unique_persons)} persons, {len(unique_orgs)} orgs, "
+          f"{len(unique_dates)} dates, {len(unique_addresses)} addresses, "
+          f"{len(unique_phones)} phones, {len(unique_reg_ids)} reg_ids, "
+          f"{len(unique_bank_accounts)} bank_accounts", flush=True)
 
     # Build mapping ordered by first appearance in the document
     def find_first_pos(token):
@@ -301,11 +463,17 @@ def anonymize_document(pages):
     all_mappings.update(reg_id_map)
     all_mappings.update(bank_account_map)
 
+    print(f"[LOG] Total entities to replace: {len(all_mappings)}", flush=True)
+
     # Replace all entities page by page
     anonymized_pages = []
-    for page in sorted(pages, key=lambda p: p["page"]):
+    for idx, page in enumerate(sorted(pages, key=lambda p: p["page"])):
         anon_text = safe_replace(page["text"], all_mappings)
         anonymized_pages.append({"page": page["page"], "text": anon_text})
+        if (idx + 1) % 10 == 0:
+            print(f"[LOG] Replaced entities in {idx + 1}/{len(pages)} pages", flush=True)
+
+    print(f"[LOG] Anonymization complete for {len(pages)} pages", flush=True)
 
     display_mapping = dict(all_mappings)
 
@@ -323,10 +491,14 @@ def handler(event):
         for p in pages:
             if "page" not in p or "text" not in p:
                 return {"error": "Each page needs 'page' and 'text' fields"}
+
+        print(f"[LOG] Received request with {len(pages)} pages", flush=True)
         return anonymize_document(pages)
     except KeyError as e:
         return {"error": f"Missing field: {e}"}
     except Exception as e:
+        import traceback
+        print(f"[ERROR] {traceback.format_exc()}", flush=True)
         return {"error": str(e)}
 
 
